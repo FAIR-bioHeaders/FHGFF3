@@ -14,6 +14,14 @@ checkout is found next to this one (or in ``FAIR_BIOHEADERS_SPECIFICATION``) the
 live comparison runs automatically; ``--no-upstream`` forces the digest-only
 check.
 
+The pin itself is checked too. ``source.ref`` must name a release tag
+(``vX.Y.Z``), never a branch such as ``main``: the copy mirrors released
+material, which resolves at its tag (shared AGENTS.md, reference classes,
+FAIR-bioHeaders-Specification#241). With an upstream checkout the tag must
+also resolve to ``source.commit``. Every file under ``header/`` must be either
+a listed copy or one of the few local files named in ``LOCAL_FILES``, so an
+unlisted file anywhere in the tree fails, not only in the copied directories.
+
 Any divergence (a changed, missing or unlisted file, or a wrong pin) exits
 non-zero. Nothing here edits the copy; see header/PROVENANCE.md for how to update
 it deliberately.
@@ -23,31 +31,83 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PROVENANCE = ROOT / "header" / "provenance.json"
-# Directories that must contain exactly the copied files, no more and no less.
-STRICT_DIRS = (
-    "header/model",
-    "header/docs",
-    "header/examples/fhgff3",
-    "header/conformance/valid",
-    "header/conformance/invalid",
-)
-# Local-only files that are allowed alongside the copied files in a strict
-# directory. header/docs/README.md is the landing page and link map for the
-# byte-exact copy; it is intentionally not part of the pinned set.
-ALLOWED_EXTRAS = frozenset({
+# The tree that must contain exactly the copied files plus LOCAL_FILES.
+HEADER_DIR = "header"
+# Local-only files that are allowed alongside the copied files. They describe
+# the copy (landing pages, link maps and the provenance record) and are
+# intentionally not part of the pinned set.
+LOCAL_FILES = frozenset({
+    "header/README.md",
+    "header/PROVENANCE.md",
+    "header/provenance.json",
     "header/docs/README.md",
+    "header/conformance/README.md",
 })
+# Released material resolves at a release tag (FAIR-bioHeaders-Specification#241).
+RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
 UPSTREAM_ENV = "FAIR_BIOHEADERS_SPECIFICATION"
 
 
 def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def validate_provenance(data):
+    """Validate checker inputs without changing their recorded authority or pins."""
+    if not isinstance(data, dict) or not isinstance(data.get("source"), dict):
+        raise ValueError("provenance requires a source object")
+    source = data["source"]
+    if not isinstance(source.get("repository"), str) or not source["repository"]:
+        raise ValueError("source.repository must name its recorded authority")
+    if not isinstance(source.get("commit"), str) or not re.fullmatch(r"[0-9a-f]{40}", source["commit"]):
+        raise ValueError("source.commit must be a full immutable commit")
+    seen = set()
+    for section in ("copied", "imports"):
+        entries = data.get(section, [])
+        if not isinstance(entries, list) or (section == "copied" and not entries):
+            requirement = "a nonempty array" if section == "copied" else "an array when present (empty is allowed)"
+            raise ValueError(f"{section} must be {requirement}")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError(f"{section} entries must be objects")
+            for field in ("upstream", "local"):
+                value = entry.get(field)
+                if field == "local" and section == "imports" and value is None:
+                    continue
+                if (not isinstance(value, str) or not value or "\\" in value
+                        or PurePosixPath(value).is_absolute()
+                        or ".." in PurePosixPath(value).parts
+                        or not PurePosixPath(value).parts or ":" in value):
+                    raise ValueError(f"{section}.{field} must be a confined relative path")
+            if (not isinstance(entry.get("sha256"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+                raise ValueError(f"{section}.sha256 must be a SHA-256 digest")
+            if section == "copied" or "size" in entry:
+                if type(entry.get("size")) is not int or entry["size"] < 0:
+                    raise ValueError(f"{section}.size must be a nonnegative integer")
+            if "local" in entry:
+                if section == "copied" and not entry["local"].startswith("header/"):
+                    raise ValueError("copied.local must be inside header/")
+                if entry["local"] in seen:
+                    raise ValueError("duplicate local copied path")
+                seen.add(entry["local"])
+    return data
+
+
+def linked_copy(path):
+    current = ROOT
+    for part in path.relative_to(ROOT).parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
 
 
 def load_provenance():
@@ -57,7 +117,10 @@ def load_provenance():
         sys.exit(f"error: {PROVENANCE} is missing")
     except json.JSONDecodeError as exc:
         sys.exit(f"error: {PROVENANCE} is not valid JSON: {exc}")
-    return data
+    try:
+        return validate_provenance(data)
+    except ValueError as exc:
+        sys.exit(f"error: {PROVENANCE}: {exc}")
 
 
 def check_local(prov):
@@ -68,6 +131,9 @@ def check_local(prov):
         local = entry["local"]
         listed[local] = entry
         path = ROOT / local
+        if linked_copy(path):
+            errors.append(f"symlink copied path: {local}")
+            continue
         if not path.is_file():
             errors.append(f"missing: {local}")
             continue
@@ -84,21 +150,51 @@ def check_local(prov):
 
 
 def check_extras(listed):
-    """Fail on files present in the strict directories but not in provenance."""
+    """Fail on files under header/ that are neither copies nor LOCAL_FILES."""
     errors = []
-    for rel_dir in STRICT_DIRS:
-        directory = ROOT / rel_dir
-        if not directory.is_dir():
-            continue
-        expected = {p for p in listed if p.startswith(rel_dir + "/")}
-        actual = {
-            str(p.relative_to(ROOT))
-            for p in directory.rglob("*")
-            if p.is_file()
-        }
-        for extra in sorted(actual - expected - ALLOWED_EXTRAS):
-            errors.append(f"unlisted file: {extra}")
+    for local in sorted(listed):
+        if not local.startswith(HEADER_DIR + "/"):
+            errors.append(f"copied file outside {HEADER_DIR}/: {local}")
+    directory = ROOT / HEADER_DIR
+    if not directory.is_dir():
+        return errors
+    actual = {
+        p.relative_to(ROOT).as_posix()
+        for p in directory.rglob("*")
+        if p.is_file() or p.is_symlink()
+    }
+    for extra in sorted(actual - set(listed) - LOCAL_FILES):
+        errors.append(f"unlisted file: {extra}")
     return errors
+
+
+def check_ref(prov):
+    """The recorded ref must be a release tag, never a branch."""
+    ref = prov.get("source", {}).get("ref")
+    if not isinstance(ref, str) or not RELEASE_TAG.fullmatch(ref):
+        return [f"source.ref {ref!r} is not a release tag (vX.Y.Z); released "
+                "material resolves at its tag, never at a branch"]
+    return []
+
+
+def check_ref_resolves(prov, repo):
+    """The recorded release tag must resolve to the recorded commit upstream."""
+    ref = prov["source"].get("ref")
+    commit = prov["source"]["commit"]
+    if not isinstance(ref, str) or not RELEASE_TAG.fullmatch(ref):
+        return []  # Already reported by check_ref.
+    result = subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+         f"refs/tags/{ref}^{{commit}}"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return [f"tag {ref} is not in {repo} (fetch the tag to check the pin)"]
+    resolved = result.stdout.strip()
+    if resolved != commit:
+        return [f"tag {ref} resolves to {resolved[:12]}..., "
+                f"not the pinned commit {commit[:12]}..."]
+    return []
 
 
 def find_upstream(explicit):
@@ -112,10 +208,8 @@ def find_upstream(explicit):
         path = Path(env).expanduser()
         if (path / ".git").exists():
             return path
-    for candidate in (
-        ROOT.parent / "FAIR-bioHeaders-Specification",
-        ROOT.parent.parent / "FAIR-bioHeaders-Specification",
-    ):
+    for parent in ROOT.parents:
+        candidate = parent / "FAIR-bioHeaders-Specification"
         if (candidate / ".git").exists():
             return candidate
     return None
@@ -123,7 +217,7 @@ def find_upstream(explicit):
 
 def git_show(repo, commit, path):
     result = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{commit}:{path}"],
+        ["git", "--no-replace-objects", "-C", str(repo), "show", f"{commit}:{path}"],
         capture_output=True,
     )
     if result.returncode != 0:
@@ -136,7 +230,7 @@ def check_upstream(prov, repo):
     errors = []
     commit = prov["source"]["commit"]
     exists = subprocess.run(
-        ["git", "-C", str(repo), "cat-file", "-e", f"{commit}^{{commit}}"],
+        ["git", "--no-replace-objects", "-C", str(repo), "cat-file", "-e", f"{commit}^{{commit}}"],
         capture_output=True,
     )
     if exists.returncode != 0:
@@ -178,13 +272,16 @@ def main(argv=None):
     print(f"  {len(prov.get('copied', []))} copied files, "
           f"{len(prov.get('imports', []))} recorded imports")
 
+    print(f"  ref {prov['source'].get('ref')!r}")
     errors, listed = check_local(prov)
     errors += check_extras(listed)
+    errors += check_ref(prov)
 
     upstream = None if args.no_upstream else find_upstream(args.upstream)
     if upstream is not None:
         upstream_errors, checked = check_upstream(prov, upstream)
         errors += upstream_errors
+        errors += check_ref_resolves(prov, upstream)
         print(f"  compared against pinned bytes in {upstream} "
               f"({checked} files)")
     elif args.upstream:
