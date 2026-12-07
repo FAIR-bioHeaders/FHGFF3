@@ -1,5 +1,7 @@
 # GFF Schema
 
+[![Shared specification DOI covering FHGFF3 headers](https://zenodo.org/badge/DOI/10.5281/zenodo.6762549.svg)](https://doi.org/10.5281/zenodo.6762549)
+
 Start with the [reader and maintainer guide](ci/WORKING-GUIDE.md) for
 setup, local checks and their limitations.
 
